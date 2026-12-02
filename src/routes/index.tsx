@@ -110,6 +110,7 @@ function ChatRoom({ session }: { session: Session }) {
   const [showFavorites, setShowFavorites] = useState(false);
   const [showNotificationSettings, setShowNotificationSettings] = useState(false);
   const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" ? true : navigator.onLine);
+  const [realtimeStatus, setRealtimeStatus] = useState<"connecting" | "connected" | "reconnecting" | "offline">("connecting");
   const [hideNotificationPreview, setHideNotificationPreview] = useState(() => typeof window !== "undefined" && localStorage.getItem("popotso-hide-notification-preview") === "true");
   const [soundsEnabled, setSoundsEnabledState] = useState(() => typeof window === "undefined" || localStorage.getItem("popotso-sounds-enabled") !== "false");
   const [vibrationEnabled, setVibrationEnabled] = useState(() => typeof window === "undefined" || localStorage.getItem("popotso-vibration-enabled") !== "false");
@@ -183,7 +184,7 @@ function ChatRoom({ session }: { session: Session }) {
     // Rehydrate signed URLs for storage media
     const hydrated = await Promise.all(
       rows.map(async (row) => {
-        if (row.attachment_path && !row.attachment_url) {
+        if (row.attachment_path) {
           try {
             const url = await signedUrlFor(row.attachment_path);
             return { ...row, attachment_url: url };
@@ -246,10 +247,43 @@ function ChatRoom({ session }: { session: Session }) {
 
   const jumpToBeginning = () => chatScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
 
-  // Realtime channel subscription for chat updates, typing indicators, and WebRTC calls
+  // Realtime channel with bounded reconnects. A fresh server sync after each
+  // subscription closes gaps caused by temporary mobile-network interruptions.
   useEffect(() => {
-    const channel = supabase
-      .channel("care-desk-chat", { config: { broadcast: { self: false } } })
+    let disposed = false;
+    let reconnectTimer: number | null = null;
+    let activeChannel: RealtimeChannel | null = null;
+    let retryAttempt = 0;
+    let generation = 0;
+    setRealtimeStatus("connecting");
+
+    const scheduleReconnect = () => {
+      if (disposed || !navigator.onLine || reconnectTimer !== null) return;
+      const baseDelay = Math.min(30_000, 1_000 * 2 ** Math.min(retryAttempt, 5));
+      const delay = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
+      retryAttempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, delay);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      if (!navigator.onLine) {
+        setRealtimeStatus("offline");
+        return;
+      }
+      const thisGeneration = ++generation;
+      if (activeChannel) {
+        const previous = activeChannel;
+        activeChannel = null;
+        if (channelRef.current === previous) channelRef.current = null;
+        void supabase.removeChannel(previous);
+      }
+      setRealtimeStatus("connecting");
+      const channel = supabase
+        .channel("care-desk-chat", { config: { broadcast: { self: false } } })
       .on(
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "messages" },
@@ -312,16 +346,53 @@ function ChatRoom({ session }: { session: Session }) {
           if (vibrationEnabledRef.current) haptic("medium");
         }
       })
-      .subscribe();
+        .subscribe((status) => {
+          if (disposed || thisGeneration !== generation) return;
+          if (status === "SUBSCRIBED") {
+            retryAttempt = 0;
+            setRealtimeStatus("connected");
+            void refreshMessages();
+          } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+            setRealtimeStatus("reconnecting");
+            scheduleReconnect();
+          }
+        });
 
-    channelRef.current = channel;
+      activeChannel = channel;
+      channelRef.current = channel;
+    };
+
+    const handleOnline = () => {
+      void refreshMessages();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      connect();
+    };
+    const handleOffline = () => {
+      setRealtimeStatus("offline");
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      const previous = activeChannel;
+      activeChannel = null;
+      if (channelRef.current === previous) channelRef.current = null;
+      if (previous) void supabase.removeChannel(previous);
+    };
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    connect();
 
     return () => {
+      disposed = true;
+      generation += 1;
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (typingTimeout.current) window.clearTimeout(typingTimeout.current);
-      // Fully remove the channel so remounts/settings changes cannot retain stale listeners.
-      void supabase.removeChannel(channel);
+      if (activeChannel) void supabase.removeChannel(activeChannel);
+      if (channelRef.current === activeChannel) channelRef.current = null;
     };
-  }, [email, markPartnerAsRead, userId]);
+  }, [email, markPartnerAsRead, refreshMessages, userId]);
 
   const patch = (clientId: string, delta: Partial<ChatMessage>) => {
     setMessages((prev) =>
@@ -824,7 +895,7 @@ function ChatRoom({ session }: { session: Session }) {
         </div>
       </header>
 
-      {showNotificationSettings && <section className="mx-3 mt-2 rounded-2xl border border-border bg-card p-3 shadow-lg animate-in fade-in slide-in-from-top-2 duration-200"><div className="mb-2 flex items-center justify-between"><h2 className="text-sm font-semibold">Settings & message recovery</h2><button type="button" onClick={() => setShowNotificationSettings(false)} aria-label="Close settings" className="flex size-10 items-center justify-center rounded-full hover:bg-secondary"><X className="size-4"/></button></div><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Send generic notifications (hide message text)</span><input type="checkbox" checked={hideNotificationPreview} onChange={(event) => updateNotificationPreview(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>App sounds</span><input type="checkbox" checked={soundsEnabled} onChange={(event) => updateSounds(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Vibration on selected alerts</span><input type="checkbox" checked={vibrationEnabled} onChange={(event) => updateVibration(event.target.checked)} className="size-5 accent-primary"/></label><div className="mt-3 rounded-xl border border-border/70 bg-secondary/40 p-3"><div className="flex items-center justify-between gap-3"><div className="min-w-0"><p className="text-sm font-semibold">Unsent messages on this device</p><p className="mt-0.5 text-xs text-muted-foreground">{failedOutboxCount === 0 ? "No stuck messages in the local outbox." : `${failedOutboxCount} message${failedOutboxCount === 1 ? "" : "s"} waiting to be sent.`}</p><p className={`mt-1 text-[11px] font-medium ${isOnline ? "text-emerald-600" : "text-destructive"}`}>{isOnline ? "Internet connection detected" : "Offline — reconnect to retry messages"}</p></div><span className="rounded-full bg-destructive/10 px-2.5 py-1 text-xs font-bold text-destructive">{failedOutboxCount}</span></div><button type="button" disabled={failedOutboxCount === 0 || !isOnline} onClick={() => void handleRetryAllFailed()} className="mt-3 min-h-11 w-full rounded-xl bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-40">Retry all unsent messages</button><button type="button" disabled={failedOutboxCount === 0} onClick={() => void handleClearFailedOutbox()} className="mt-2 min-h-11 w-full rounded-xl bg-destructive px-3 py-2 text-sm font-semibold text-destructive-foreground disabled:cursor-not-allowed disabled:opacity-40">Clear unsent messages from this device</button><p className="mt-2 text-[11px] text-muted-foreground">This removes only failed drafts stored on this device. Messages already delivered to the chat remain untouched. Android's “Clear cache” does not necessarily erase this saved outbox.</p></div><p className="mt-2 text-[11px] text-muted-foreground">These preferences are stored on this device. Android notification permission and device sound settings still apply.</p></section>}
+      {showNotificationSettings && <section className="mx-3 mt-2 rounded-2xl border border-border bg-card p-3 shadow-lg animate-in fade-in slide-in-from-top-2 duration-200"><div className="mb-2 flex items-center justify-between"><h2 className="text-sm font-semibold">Settings & message recovery</h2><button type="button" onClick={() => setShowNotificationSettings(false)} aria-label="Close settings" className="flex size-10 items-center justify-center rounded-full hover:bg-secondary"><X className="size-4"/></button></div><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Send generic notifications (hide message text)</span><input type="checkbox" checked={hideNotificationPreview} onChange={(event) => updateNotificationPreview(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>App sounds</span><input type="checkbox" checked={soundsEnabled} onChange={(event) => updateSounds(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Vibration on selected alerts</span><input type="checkbox" checked={vibrationEnabled} onChange={(event) => updateVibration(event.target.checked)} className="size-5 accent-primary"/></label><div className="mt-3 rounded-xl border border-border/70 bg-secondary/40 p-3"><div className="flex items-center justify-between gap-3"><div className="min-w-0"><p className="text-sm font-semibold">Unsent messages on this device</p><p className="mt-0.5 text-xs text-muted-foreground">{failedOutboxCount === 0 ? "No stuck messages in the local outbox." : `${failedOutboxCount} message${failedOutboxCount === 1 ? "" : "s"} waiting to be sent.`}</p><p className={`mt-1 text-[11px] font-medium ${isOnline ? "text-emerald-600" : "text-destructive"}`}>{isOnline ? "Internet connection detected" : "Offline — reconnect to retry messages"}</p><p className="mt-1 text-[11px] text-muted-foreground">Chat sync: {realtimeStatus === "connected" ? "Connected" : realtimeStatus === "reconnecting" ? "Reconnecting…" : realtimeStatus === "offline" ? "Waiting for internet" : "Connecting…"}</p></div><span className="rounded-full bg-destructive/10 px-2.5 py-1 text-xs font-bold text-destructive">{failedOutboxCount}</span></div><button type="button" disabled={failedOutboxCount === 0 || !isOnline} onClick={() => void handleRetryAllFailed()} className="mt-3 min-h-11 w-full rounded-xl bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-40">Retry all unsent messages</button><button type="button" disabled={failedOutboxCount === 0} onClick={() => void handleClearFailedOutbox()} className="mt-2 min-h-11 w-full rounded-xl bg-destructive px-3 py-2 text-sm font-semibold text-destructive-foreground disabled:cursor-not-allowed disabled:opacity-40">Clear unsent messages from this device</button><p className="mt-2 text-[11px] text-muted-foreground">This removes only failed drafts stored on this device. Messages already delivered to the chat remain untouched. Android's “Clear cache” does not necessarily erase this saved outbox.</p></div><p className="mt-2 text-[11px] text-muted-foreground">These preferences are stored on this device. Android notification permission and device sound settings still apply.</p></section>}
 
       {/* Messages Scroll Area */}
       <main ref={chatScrollRef} onScroll={handleChatScroll} className="relative flex-1 overflow-y-auto px-4 py-4">

@@ -109,56 +109,102 @@ export async function uploadRaw(
   onProgress: (fraction: number) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const { data } = await supabase.auth.getSession();
-  const token = data.session?.access_token;
-  if (!token) throw new Error("Not signed in");
+  const uploadOnce = async (token: string): Promise<void> => {
+    if (signal?.aborted) throw new DOMException("Upload aborted", "AbortError");
+    const url = `${import.meta.env["VITE_SUPABASE_URL"]}/storage/v1/object/${BUCKET}/${path}`;
 
-  if (signal?.aborted) {
-    throw new DOMException("Upload aborted", "AbortError");
-  }
+    await new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      let settled = false;
+      const cleanup = () => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        xhr.onload = null;
+        xhr.onerror = null;
+        xhr.ontimeout = null;
+        xhr.onabort = null;
+      };
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (error) reject(error);
+        else resolve();
+      };
+      const onAbort = () => {
+        xhr.abort();
+        finish(new DOMException("Upload aborted", "AbortError"));
+      };
 
-  const url = `${import.meta.env["VITE_SUPABASE_URL"]}/storage/v1/object/${BUCKET}/${path}`;
+      xhr.open("POST", url, true);
+      xhr.timeout = 120_000;
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      xhr.setRequestHeader("apikey", import.meta.env["VITE_SUPABASE_PUBLISHABLE_KEY"] as string);
+      xhr.setRequestHeader("cache-control", "3600");
+      // A retry reuses the exact object path and safely overwrites its partial upload.
+      xhr.setRequestHeader("x-upsert", "true");
+      if (contentType) xhr.setRequestHeader("content-type", contentType);
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress(event.loaded / event.total);
+      };
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) finish();
+        else finish(new Error(`Storage upload failed (${xhr.status}): ${xhr.responseText || "No server details"}`));
+      };
+      xhr.onerror = () => finish(new Error("Network error during storage upload"));
+      xhr.ontimeout = () => finish(new Error("Storage upload timed out"));
+      xhr.onabort = () => finish(new DOMException("Upload aborted", "AbortError"));
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      xhr.send(file);
+    });
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    const onAbort = () => {
-      xhr.abort();
-      reject(new DOMException("Upload aborted", "AbortError"));
-    };
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
+  let refreshedAfterAuthFailure = false;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (signal?.aborted) throw new DOMException("Upload aborted", "AbortError");
+    const { data, error } = await supabase.auth.getSession();
+    if (error) throw error;
+    let token = data.session?.access_token;
+    if (!token) throw new Error("Not signed in");
+
+    try {
+      await uploadOnce(token);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes("(401)") && !refreshedAfterAuthFailure) {
+        refreshedAfterAuthFailure = true;
+        const refreshed = await supabase.auth.refreshSession();
+        if (refreshed.error || !refreshed.data.session?.access_token) {
+          throw refreshed.error ?? new Error("Your session expired. Sign in again to upload this file.");
+        }
+        token = refreshed.data.session.access_token;
+        try {
+          await uploadOnce(token);
+          return;
+        } catch (refreshError) {
+          lastError = refreshError;
+          if (signal?.aborted || (refreshError instanceof DOMException && refreshError.name === "AbortError")) throw refreshError;
+        }
+      }
+      if (attempt < 2) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = window.setTimeout(resolve, 700 * 2 ** attempt);
+          if (signal) {
+            const abort = () => {
+              window.clearTimeout(timer);
+              signal.removeEventListener("abort", abort);
+              reject(new DOMException("Upload aborted", "AbortError"));
+            };
+            signal.addEventListener("abort", abort, { once: true });
+          }
+        });
+      }
     }
-
-    xhr.open("POST", url, true);
-    xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-    xhr.setRequestHeader("apikey", import.meta.env["VITE_SUPABASE_PUBLISHABLE_KEY"] as string);
-    xhr.setRequestHeader("cache-control", "3600");
-    // Retrying the same client message reuses its storage path safely.
-    xhr.setRequestHeader("x-upsert", "true");
-    if (contentType) xhr.setRequestHeader("content-type", contentType);
-
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable) onProgress(event.loaded / event.total);
-    };
-
-    xhr.onload = () => {
-      if (signal) signal.removeEventListener("abort", onAbort);
-      if (xhr.status >= 200 && xhr.status < 300) resolve();
-      else reject(new Error(xhr.responseText || `Upload failed (${xhr.status})`));
-    };
-
-    xhr.onerror = () => {
-      if (signal) signal.removeEventListener("abort", onAbort);
-      reject(new Error("Network error during upload"));
-    };
-
-    xhr.onabort = () => {
-      if (signal) signal.removeEventListener("abort", onAbort);
-      reject(new DOMException("Upload aborted", "AbortError"));
-    };
-
-    xhr.send(file);
-  });
+  }
+  throw lastError instanceof Error ? lastError : new Error("Storage upload failed after retries");
 }
 
 export async function signedUrlFor(path: string) {
