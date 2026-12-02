@@ -109,12 +109,23 @@ function ChatRoom({ session }: { session: Session }) {
   const [showGames, setShowGames] = useState(false);
   const [showFavorites, setShowFavorites] = useState(false);
   const [showNotificationSettings, setShowNotificationSettings] = useState(false);
+  const [isOnline, setIsOnline] = useState(() => typeof navigator === "undefined" ? true : navigator.onLine);
   const [hideNotificationPreview, setHideNotificationPreview] = useState(() => typeof window !== "undefined" && localStorage.getItem("popotso-hide-notification-preview") === "true");
   const [soundsEnabled, setSoundsEnabledState] = useState(() => typeof window === "undefined" || localStorage.getItem("popotso-sounds-enabled") !== "false");
   const [vibrationEnabled, setVibrationEnabled] = useState(() => typeof window === "undefined" || localStorage.getItem("popotso-vibration-enabled") !== "false");
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).has("gameChallenge")) setShowGames(true);
+  }, []);
+
+  useEffect(() => {
+    const updateConnection = () => setIsOnline(navigator.onLine);
+    window.addEventListener("online", updateConnection);
+    window.addEventListener("offline", updateConnection);
+    return () => {
+      window.removeEventListener("online", updateConnection);
+      window.removeEventListener("offline", updateConnection);
+    };
   }, []);
   const [inCall, setInCall] = useState(false);
   const [callWithVideo, setCallWithVideo] = useState(false);
@@ -344,6 +355,7 @@ function ChatRoom({ session }: { session: Session }) {
       const { data: existing, error: lookupError } = await db
         .from("messages")
         .select("*")
+        .eq("sender_id", userId)
         .eq("client_id", clientId)
         .maybeSingle();
       if (lookupError) throw lookupError;
@@ -360,6 +372,7 @@ function ChatRoom({ session }: { session: Session }) {
           const { data: reconciled } = await db
             .from("messages")
             .select("*")
+            .eq("sender_id", userId)
             .eq("client_id", clientId)
             .maybeSingle();
           if (!reconciled) throw error;
@@ -387,7 +400,8 @@ function ChatRoom({ session }: { session: Session }) {
         // Push delivery must never turn a successfully-sent chat message into a failed message.
         console.error("Partner notification request failed:", error);
       });
-    } catch {
+    } catch (error) {
+      console.error("Message delivery failed; kept safely in local outbox:", error);
       patch(clientId, { failed: true, pending: false });
       playSound("wrong");
       putOutbox({
@@ -538,6 +552,14 @@ function ChatRoom({ session }: { session: Session }) {
       }
     } finally {
       retryingMessages.current.delete(cid);
+    }
+  };
+
+  const handleRetryAllFailed = async () => {
+    if (!isOnline || retryingMessages.current.size > 0) return;
+    const queued = messages.filter((message) => message.sender_id === userId && message.failed);
+    for (const message of queued) {
+      await handleRetry(message);
     }
   };
 
@@ -802,7 +824,7 @@ function ChatRoom({ session }: { session: Session }) {
         </div>
       </header>
 
-      {showNotificationSettings && <section className="mx-3 mt-2 rounded-2xl border border-border bg-card p-3 shadow-lg animate-in fade-in slide-in-from-top-2 duration-200"><div className="mb-2 flex items-center justify-between"><h2 className="text-sm font-semibold">Settings & message recovery</h2><button type="button" onClick={() => setShowNotificationSettings(false)} aria-label="Close settings" className="flex size-10 items-center justify-center rounded-full hover:bg-secondary"><X className="size-4"/></button></div><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Send generic notifications (hide message text)</span><input type="checkbox" checked={hideNotificationPreview} onChange={(event) => updateNotificationPreview(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>App sounds</span><input type="checkbox" checked={soundsEnabled} onChange={(event) => updateSounds(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Vibration on selected alerts</span><input type="checkbox" checked={vibrationEnabled} onChange={(event) => updateVibration(event.target.checked)} className="size-5 accent-primary"/></label><div className="mt-3 rounded-xl border border-border/70 bg-secondary/40 p-3"><div className="flex items-center justify-between gap-3"><div className="min-w-0"><p className="text-sm font-semibold">Unsent messages on this device</p><p className="mt-0.5 text-xs text-muted-foreground">{failedOutboxCount === 0 ? "No stuck messages in the local outbox." : `${failedOutboxCount} message${failedOutboxCount === 1 ? "" : "s"} waiting to be sent.`}</p></div><span className="rounded-full bg-destructive/10 px-2.5 py-1 text-xs font-bold text-destructive">{failedOutboxCount}</span></div><button type="button" disabled={failedOutboxCount === 0} onClick={() => void handleClearFailedOutbox()} className="mt-3 min-h-11 w-full rounded-xl bg-destructive px-3 py-2 text-sm font-semibold text-destructive-foreground disabled:cursor-not-allowed disabled:opacity-40">Clear unsent messages from this device</button><p className="mt-2 text-[11px] text-muted-foreground">This removes only failed drafts stored on this device. Messages already delivered to the chat remain untouched. Android's “Clear cache” does not necessarily erase this saved outbox.</p></div><p className="mt-2 text-[11px] text-muted-foreground">These preferences are stored on this device. Android notification permission and device sound settings still apply.</p></section>}
+      {showNotificationSettings && <section className="mx-3 mt-2 rounded-2xl border border-border bg-card p-3 shadow-lg animate-in fade-in slide-in-from-top-2 duration-200"><div className="mb-2 flex items-center justify-between"><h2 className="text-sm font-semibold">Settings & message recovery</h2><button type="button" onClick={() => setShowNotificationSettings(false)} aria-label="Close settings" className="flex size-10 items-center justify-center rounded-full hover:bg-secondary"><X className="size-4"/></button></div><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Send generic notifications (hide message text)</span><input type="checkbox" checked={hideNotificationPreview} onChange={(event) => updateNotificationPreview(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>App sounds</span><input type="checkbox" checked={soundsEnabled} onChange={(event) => updateSounds(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Vibration on selected alerts</span><input type="checkbox" checked={vibrationEnabled} onChange={(event) => updateVibration(event.target.checked)} className="size-5 accent-primary"/></label><div className="mt-3 rounded-xl border border-border/70 bg-secondary/40 p-3"><div className="flex items-center justify-between gap-3"><div className="min-w-0"><p className="text-sm font-semibold">Unsent messages on this device</p><p className="mt-0.5 text-xs text-muted-foreground">{failedOutboxCount === 0 ? "No stuck messages in the local outbox." : `${failedOutboxCount} message${failedOutboxCount === 1 ? "" : "s"} waiting to be sent.`}</p><p className={`mt-1 text-[11px] font-medium ${isOnline ? "text-emerald-600" : "text-destructive"}`}>{isOnline ? "Internet connection detected" : "Offline — reconnect to retry messages"}</p></div><span className="rounded-full bg-destructive/10 px-2.5 py-1 text-xs font-bold text-destructive">{failedOutboxCount}</span></div><button type="button" disabled={failedOutboxCount === 0 || !isOnline} onClick={() => void handleRetryAllFailed()} className="mt-3 min-h-11 w-full rounded-xl bg-primary px-3 py-2 text-sm font-semibold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-40">Retry all unsent messages</button><button type="button" disabled={failedOutboxCount === 0} onClick={() => void handleClearFailedOutbox()} className="mt-2 min-h-11 w-full rounded-xl bg-destructive px-3 py-2 text-sm font-semibold text-destructive-foreground disabled:cursor-not-allowed disabled:opacity-40">Clear unsent messages from this device</button><p className="mt-2 text-[11px] text-muted-foreground">This removes only failed drafts stored on this device. Messages already delivered to the chat remain untouched. Android's “Clear cache” does not necessarily erase this saved outbox.</p></div><p className="mt-2 text-[11px] text-muted-foreground">These preferences are stored on this device. Android notification permission and device sound settings still apply.</p></section>}
 
       {/* Messages Scroll Area */}
       <main ref={chatScrollRef} onScroll={handleChatScroll} className="relative flex-1 overflow-y-auto px-4 py-4">
