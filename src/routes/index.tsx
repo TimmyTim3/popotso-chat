@@ -141,6 +141,7 @@ function ChatRoom({ session }: { session: Session }) {
   const partnerEmail: MemberEmail = isNicky ? "tim@popotso.app" : "nicky@popotso.app";
   const partnerName = isNicky ? "Tim" : "Nicky";
   const unreadCount = messages.filter((message) => message.sender_id !== userId && !message.read_at).length;
+  const failedOutboxCount = messages.filter((message) => message.sender_id === userId && message.failed).length;
   const updateNotificationPreview = (enabled: boolean) => { setHideNotificationPreview(enabled); localStorage.setItem("popotso-hide-notification-preview", String(enabled)); };
   const updateSounds = (enabled: boolean) => { setSoundsEnabledState(enabled); localStorage.setItem("popotso-sounds-enabled", String(enabled)); setSoundsEnabled(enabled); };
   const updateVibration = (enabled: boolean) => { setVibrationEnabled(enabled); localStorage.setItem("popotso-vibration-enabled", String(enabled)); };
@@ -185,8 +186,17 @@ function ChatRoom({ session }: { session: Session }) {
 
     const outbox = loadOutbox(userId);
     const serverClientIds = new Set(hydrated.map((m) => m.client_id).filter(Boolean));
-    const pendingOutbox = outbox.filter((m) => !serverClientIds.has(m.client_id));
 
+    // Remove local queue entries that the server has already accepted. This
+    // prevents stale failed copies from resurfacing after a later refresh.
+    for (const item of outbox) {
+      if (item.client_id && serverClientIds.has(item.client_id)) {
+        deleteOutbox(item.client_id);
+        void deleteBlob(item.client_id);
+      }
+    }
+
+    const pendingOutbox = outbox.filter((m) => !m.client_id || !serverClientIds.has(m.client_id));
     setMessages(dedupeMessages([...hydrated, ...pendingOutbox]));
     void markPartnerAsRead();
   }, [userId, markPartnerAsRead]);
@@ -544,6 +554,24 @@ function ChatRoom({ session }: { session: Session }) {
     haptic("light");
   };
 
+  const handleClearFailedOutbox = async () => {
+    const failed = messages.filter((message) => message.sender_id === userId && message.failed);
+    if (!failed.length) return;
+
+    const confirmed = window.confirm(
+      `Remove ${failed.length} unsent message${failed.length === 1 ? "" : "s"} from this device? Delivered chat history will not be affected.`,
+    );
+    if (!confirmed) return;
+
+    const ids = new Set(failed.map((message) => message.client_id || message.id));
+    for (const id of ids) {
+      deleteOutbox(id);
+      await deleteBlob(id);
+    }
+    setMessages((previous) => previous.filter((message) => !ids.has(message.client_id || message.id)));
+    haptic("light");
+  };
+
   const handleEdit = useCallback((message: ChatMessage) => {
     setEditingMessage(message);
   }, []);
@@ -774,7 +802,7 @@ function ChatRoom({ session }: { session: Session }) {
         </div>
       </header>
 
-      {showNotificationSettings && <section className="mx-3 mt-2 rounded-2xl border border-border bg-card p-3 shadow-lg animate-in fade-in slide-in-from-top-2 duration-200"><div className="mb-2 flex items-center justify-between"><h2 className="text-sm font-semibold">Notification preferences</h2><button type="button" onClick={() => setShowNotificationSettings(false)} aria-label="Close notification settings" className="flex size-10 items-center justify-center rounded-full hover:bg-secondary"><X className="size-4"/></button></div><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Send generic notifications (hide message text)</span><input type="checkbox" checked={hideNotificationPreview} onChange={(event) => updateNotificationPreview(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>App sounds</span><input type="checkbox" checked={soundsEnabled} onChange={(event) => updateSounds(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Vibration on selected alerts</span><input type="checkbox" checked={vibrationEnabled} onChange={(event) => updateVibration(event.target.checked)} className="size-5 accent-primary"/></label><p className="mt-1 text-[11px] text-muted-foreground">These preferences are stored on this device. Generic notification text applies to alerts sent from this account. Android notification permission and device sound settings still apply.</p></section>}
+      {showNotificationSettings && <section className="mx-3 mt-2 rounded-2xl border border-border bg-card p-3 shadow-lg animate-in fade-in slide-in-from-top-2 duration-200"><div className="mb-2 flex items-center justify-between"><h2 className="text-sm font-semibold">Settings & message recovery</h2><button type="button" onClick={() => setShowNotificationSettings(false)} aria-label="Close settings" className="flex size-10 items-center justify-center rounded-full hover:bg-secondary"><X className="size-4"/></button></div><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Send generic notifications (hide message text)</span><input type="checkbox" checked={hideNotificationPreview} onChange={(event) => updateNotificationPreview(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>App sounds</span><input type="checkbox" checked={soundsEnabled} onChange={(event) => updateSounds(event.target.checked)} className="size-5 accent-primary"/></label><label className="flex min-h-12 items-center justify-between gap-3 text-sm"><span>Vibration on selected alerts</span><input type="checkbox" checked={vibrationEnabled} onChange={(event) => updateVibration(event.target.checked)} className="size-5 accent-primary"/></label><div className="mt-3 rounded-xl border border-border/70 bg-secondary/40 p-3"><div className="flex items-center justify-between gap-3"><div className="min-w-0"><p className="text-sm font-semibold">Unsent messages on this device</p><p className="mt-0.5 text-xs text-muted-foreground">{failedOutboxCount === 0 ? "No stuck messages in the local outbox." : `${failedOutboxCount} message${failedOutboxCount === 1 ? "" : "s"} waiting to be sent.`}</p></div><span className="rounded-full bg-destructive/10 px-2.5 py-1 text-xs font-bold text-destructive">{failedOutboxCount}</span></div><button type="button" disabled={failedOutboxCount === 0} onClick={() => void handleClearFailedOutbox()} className="mt-3 min-h-11 w-full rounded-xl bg-destructive px-3 py-2 text-sm font-semibold text-destructive-foreground disabled:cursor-not-allowed disabled:opacity-40">Clear unsent messages from this device</button><p className="mt-2 text-[11px] text-muted-foreground">This removes only failed drafts stored on this device. Messages already delivered to the chat remain untouched. Android's “Clear cache” does not necessarily erase this saved outbox.</p></div><p className="mt-2 text-[11px] text-muted-foreground">These preferences are stored on this device. Android notification permission and device sound settings still apply.</p></section>}
 
       {/* Messages Scroll Area */}
       <main ref={chatScrollRef} onScroll={handleChatScroll} className="relative flex-1 overflow-y-auto px-4 py-4">
